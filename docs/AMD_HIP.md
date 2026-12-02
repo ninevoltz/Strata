@@ -658,7 +658,10 @@ portable wave64 paths as on gfx906 (unconfirmed static analysis: no measurement 
 
 **ROCm.** The build needs a ROCm whose hipBLAS and rocBLAS kernels cover gfx908. AMD's multi-architecture ROCm 7.14
 line ships gfx908 packages (`amdrocm-core7.14-gfx908` from `https://repo.amd.com/rocm/packages-multi-arch`); the runs
-below used ROCm 7.14.1 from that feed. hipBLASLt is not used (the compat layer maps cuBLAS onto hipBLAS).
+below used ROCm 7.14.1 from that feed. hipBLASLt is not used (the compat layer maps cuBLAS onto hipBLAS): the build
+has no `STRATA_HIPBLASLT_AVAILABLE` define, so a tuning table ([Tuning table](#tuning-table)) changes nothing here -
+measured on this host, prompt speed with and without `STRATA_HIPBLASLT_TUNING` was the same (1,868 and 1,943 against
+1,863 and 1,953 tok/s). The [Tuning table](#tuning-table) work is for the wave32 HIP builds.
 
 ```sh
 # with a checkout of Strata; a ROCm whose libraries cover gfx908 in /opt/rocm
@@ -683,6 +686,21 @@ CUDA-shaped report for its own arch). One note from this host: `pool_tasks_test`
 timed out at 180 s twice in about ten runs and passed in ~4 s in all the others; it is a CPU-side race worth a report
 of its own. This tree's `ctest` suite and the setup end to end have not been re-run on the card since the port
 landed (the check counts above are from the 0.1.66 core, not measured on this tree).
+
+The same host with the Unsloth Q8_0 model served (262,144-token context, 8-bit KV cache, the layers split over the
+four cards) gave these prompt speeds for a fresh 7,358-token prompt: 1,066 tok/s on setup's default choices; 1,362
+tok/s with a 40 GiB expert RAM budget (`--resident-budget-gib 40`); 1,868-1,953 tok/s after also reading 4,096-token
+prompt chunks (`--prefill 4096`) - +78% over the defaults together. 4,096 is the size that suits this prompt: at 8,192
+the prompt is a single chunk with no window to overlap and the same run gives ~1,380 tok/s. Generation gives
+55-58 tok/s and none of the three moves it (the run-to-run spread of the probe is +-8%); sweeping `--spec` over
+2/4/6 and `--spec-min-p` over 0.3-0.7 stays within 56.3-58.4 tok/s - the draft layer takes about half its own
+guesses back whatever the settings, so the setting is not the limit.
+
+**Cards wired together.** A four-card hive joined by Infinity Fabric bridges has peer access on all six pairs and
+copies 54-57 GB/s card to card (1 GiB peer copies, measured on this host with the engine stopped - the model holds
+the cards otherwise). The layer split does not use those links: a stage hands the next stage one token's hidden
+state through system RAM ([MULTI_GPU.md](MULTI_GPU.md#how-the-split-works)), and this engine has no path that sums
+across the cards per token (the remote-experts runtime runs only in the hy4 family, which this build does not carry).
 
 Two numbers differ from CUDA cards and the tests carry them as wave64 rules:
 
@@ -713,6 +731,10 @@ fallbacks; look for `fallbacks=0`. The test `hip_prefill_hipblaslt_gemm` is a sm
 prove that every solution id is valid.
 
 Tables in `terminal/tools/hip`:
+
+The wave64 compat builds (gfx906, gfx908) do not compile the hipBLASLt path at all (`STRATA_HIPBLASLT_AVAILABLE` is
+only defined for the wave32 HIP build), so they ignore every table - measured on gfx908, the same speeds with and
+without a table.
 
 | File | Card, calibrated with | Notes |
 | --- | --- | --- |
