@@ -16,6 +16,12 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>   // __host__ / __device__ / __forceinline__: CUDA keywords, but HIP MACROS (host_defines.h) -
+                            // the wave64 compat build (STRATA_HIP_GFX906/908) has no force-include, so a header that
+                            // is reached before the TU's first runtime include must name it itself (as bell.cuh does)
+#endif
+
 #if defined(__HIPCC__)
 #define STRATA_KVF8_MEMCPY __builtin_memcpy   // clang HIP with the MSVC STL (Windows): std::memcpy is host-only inside a __host__ __device__ function
 #else

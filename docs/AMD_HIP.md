@@ -38,6 +38,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+| Instinct MI100 | gfx908 | source build driven by setup (`--backend hip`), validated on its owner's MI100 ([gfx908](#gfx908-instinct-mi100-wave64-built-from-source)) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
 (gfx1012) builds by hand: [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
@@ -635,6 +636,62 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 
 Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
 a single-card run. Other measurements are under [History](#history--older-measurements).
+
+## gfx908 (Instinct MI100): wave64, built from source
+
+gfx908 (Instinct MI100, CDNA1) runs 64-lane wavefronts like gfx906, and it takes the same wave64 compat build: the
+CUDA sources compiled as HIP through a small compat layer (`include/strata/platform/hip_compat/`), with a CUDA warp
+mapped to a logical half of the 64-lane wavefront. `-DSTRATA_HIP_GFX908=ON` turns it on (it is a second name for the
+gfx906 build: it sets `STRATA_HIP_GFX906` too, the tree-wide marker of that build, and compiles for gfx908 by
+default). Setup drives this build itself on Linux: `./setup.sh --backend hip` compiles the engine with the cmake
+line below when /opt/rocm is a ROCm whose libraries cover gfx908 (AMD's multi-arch packages), and stops with a
+pointer to this section when it is not. The same line builds it by hand, and `terminal/serve/server.py` runs the
+resulting binary like any other engine's.
+
+What differs from gfx906: the gfx906 attention switches (`STRATA_GFX906_ATTN_QUERY_SWIZZLE`,
+`STRATA_GFX906_ATTN_REDUCE12`) check the card's name at run time and decline gfx908, so they stay off there. The rest
+of the rules are the same: a wave32 card seen by this build is refused at start, the engine runs only on the
+architecture it was compiled for, and the Qwen3.6 family is not part of this build (`strata --families` lists what the
+binary runs); strata-inkling's GPU plug-ins want a CUDA toolkit and stay out too (the host engine builds).
+gfx908 has MFMA matrix cores that gfx906 lacks; the engine has no kernels that use them, so everything runs the same
+portable wave64 paths as on gfx906 (unconfirmed static analysis: no measurement of an MFMA path exists).
+
+**ROCm.** The build needs a ROCm whose hipBLAS and rocBLAS kernels cover gfx908. AMD's multi-architecture ROCm 7.14
+line ships gfx908 packages (`amdrocm-core7.14-gfx908` from `https://repo.amd.com/rocm/packages-multi-arch`); the runs
+below used ROCm 7.14.1 from that feed. hipBLASLt is not used (the compat layer maps cuBLAS onto hipBLAS).
+
+```sh
+# with a checkout of Strata; a ROCm whose libraries cover gfx908 in /opt/rocm
+cmake -S engine -B build-908 \
+  -DCMAKE_BUILD_TYPE=Release -DSTRATA_HIP_GFX908=ON \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+cmake --build build-908 --target strata -j8
+```
+
+Run the registered checks with `ctest --test-dir build-908 --output-on-failure --timeout 60 -E
+'^(ple_parity|platform_memory_test)$'`, as under [Build](#build).
+
+**Measured on the host the port was made on** (4x Instinct MI100 32 GB, Ryzen 9 9950X3D, ROCm 7.14.1, the engine
+core as of 0.1.66): with the exclusions above the full serial `ctest` run gives 386 checks there: all pass but the CPU
+pool check below, which times out now and then and passes on a re-run. 39 checks self-skip with exit 77 - CUDA
+tensor-core, wave32 and CPU-feature checks this build does not carry. The three `mmvq_il_parity` checks are
+not registered here: `native_q8_1_interleave` is a
+CUDA kernel and refuses the call in a wave64 build, so there is nothing to agree with. `strata --selftest` passes on
+the card, and `strata-device --list-devices` lists every MI100 ("compute capability 9.0" is the compat build's
+CUDA-shaped report for its own arch). One note from this host: `pool_tasks_test` - the CPU expert pool, nothing to do with the card -
+timed out at 180 s twice in about ten runs and passed in ~4 s in all the others; it is a CPU-side race worth a report
+of its own. This tree's `ctest` suite and the setup end to end have not been re-run on the card since the port
+landed (the check counts above are from the 0.1.66 core, not measured on this tree).
+
+Two numbers differ from CUDA cards and the tests carry them as wave64 rules:
+
+- The wave64 dequant kernel hands back `+0` where the host reference gives `-0`. That is every FP16 difference
+  `native_dense_parity` finds for Q3_K and Q6_K on this card (the FP32 and BF16 outputs are bit-identical); the sign
+  of a zero changes no arithmetic, and the test accepts the flips in a wave64 build.
+- A card's first stream and event cost 148 MiB here (measured: 151552 KiB) - ROCclr backs them with the card's HSA
+  queue, under 16 MiB on NVIDIA. `conversation_copy_streams_test` allows 192 MiB in the wave64 build and still checks
+  that later threads reuse the pooled stream.
 
 ## Tuning table
 

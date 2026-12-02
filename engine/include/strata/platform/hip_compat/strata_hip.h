@@ -1,10 +1,11 @@
-// strata_hip.h - the CUDA runtime/cuBLAS names Strata uses, mapped onto HIP/hipBLAS for AMD GPUs (gfx906).
+// strata_hip.h - the CUDA runtime/cuBLAS names Strata uses, mapped onto HIP/hipBLAS for AMD wave64 cards (gfx906,
+// gfx908).
 //
 // This directory is put FIRST on the include path of a STRATA_ENABLE_HIP build only; its `cuda_runtime.h`,
 // `cuda_fp16.h` and `cublas_v2.h` include this header instead of the NVIDIA ones, so the engine's sources stay
 // one tree.  The mapping list follows llama.cpp's ggml-cuda/vendors/hip.h (MIT) where the two overlap.
 //
-// The warp contract: every Strata kernel is written for a 32-lane warp.  gfx906 runs 64-lane wavefronts, so
+// The warp contract: every Strata kernel is written for a 32-lane warp.  gfx906 and gfx908 run 64-lane wavefronts, so
 // here a CUDA warp is a LOGICAL 32-lane half of a wavefront: every shuffle defaults to width 32 (a
 // `__shfl_down_sync(m, v, 1)` at lane 31 must not read lane 32), `__ballot_sync` returns the 32-bit mask of the
 // caller's own half, and `__syncwarp` is a wavefront barrier plus an LDS fence.  That keeps every kernel's
@@ -21,12 +22,15 @@
 #include <cstdint>
 #include <cstdlib>
 
+// The marker of the wave64 compat build (a gfx906 or a gfx908 target; STRATA_HIP_GFX908 says which): every
+// "CUDA branch" of the tree reads this, and the kernels tuned for gfx906 hardware check the card's name at run time.
 #define STRATA_HIP_GFX906 1
 
 // ---- runtime: types and constants ------------------------------------------------------------------------
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
 #define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorInvalidValue hipErrorInvalidValue   // src/prefill/gdn_chunk.cu names it in its HIP branch
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
@@ -69,6 +73,8 @@
 // counterpart constant, so spell it out (the carveout attribute takes an int percentage).
 #define cudaSharedmemCarveoutMaxShared 100
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated               // the mgpu probe (src/mgpu/probe.cpp): UMA cards
+#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout // ditto: the watchdog limit CUDA reports per card
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
@@ -98,6 +104,10 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+// The P2P topology probe (src/core/peer_experts.cpp, #2666): HIP spells the same query and the PCI bus id the same way.
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDriverGetVersion hipDriverGetVersion
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
@@ -309,3 +319,22 @@ static __device__ __forceinline__ unsigned int strata_byte_perm(unsigned int x, 
 #define __byte_perm(x, y, s) strata_byte_perm((unsigned int) (x), (unsigned int) (y), (unsigned int) (s))
 
 #endif  // device side
+
+// __half_as_ushort / __ushort_as_half: hip_fp16.h declares these only when the translation unit is compiled as HIP
+// (__HIPCC__); a host-only C++ file of this tree (a test .cpp built by the plain host compiler) gets neither, and
+// the device section above is not part of such a translation unit.  CUDA spells them bit casts, and so do these.
+// A device-side HIP compile keeps hip_fp16.h's own version.
+#if !defined(__HIPCC__)
+static inline unsigned short strata_half_as_ushort(__half h) {
+    unsigned short u;
+    __builtin_memcpy(&u, &h, 2);
+    return u;
+}
+static inline __half strata_ushort_as_half(unsigned short u) {
+    __half h;
+    __builtin_memcpy(&h, &u, 2);
+    return h;
+}
+#define __half_as_ushort(h) strata_half_as_ushort((h))
+#define __ushort_as_half(u) strata_ushort_as_half((u))
+#endif

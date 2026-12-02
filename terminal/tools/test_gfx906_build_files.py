@@ -26,6 +26,13 @@ class Gfx906CMake(unittest.TestCase):
             before = text[:match.start()]
             self.assertGreater(before.rfind("#if defined(STRATA_HAVE_QWEN35)"), before.rfind("#endif"), match.group(0))
 
+    def test_the_inkling_cuda_plugins_are_out_of_the_wave64_build(self):
+        # the inkling2 GPU plug-ins call enable_language(CUDA) + find_package(CUDAToolkit) themselves: the wave64
+        # compat build carries no CUDA toolkit, so both gates must exclude it (docs/AMD_HIP.md, the gfx906 section)
+        text = (ROOT.parent / "engine" / "src" / "inkling2" / "CMakeLists.txt").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)", text)
+        self.assertIn('if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)', text)
+
     def test_the_f16_stub_is_in_the_gfx906_build(self):
         # 0.2.16: llama.cpp's MMQ (and with it the trellis overlay and the W4A4 unit) is out of the tree; strata_pf_own, Strata's own prompt
         # kernels, takes moe_f16_kq.cu and moe_p1a.cu on gfx906 (moe_fused_iq.cu calls them), and every .cu of src/ is compiled as HIP

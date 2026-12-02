@@ -272,10 +272,14 @@ int main(int argc, char** argv) {
     cudaStream_t s = nullptr;
     check(cudaStreamCreate(&s), "stream");
     int bad = 0;
-    bad += test_argmax(rng, s);
+#if !defined(STRATA_HIP_GFX906)
+    bad += test_argmax(rng, s);   // argmax_rows / row_top_prob_split are wave32 kernels; the wave64 build verifies with the one-block path and these are not built
+#endif
     bad += test_mapped_multi(rng, s);
     bad += test_quantize_q8_0_scaled(rng, s);
-    if (do_bench && bad == 0) bench_head_ops(s);
+#if !defined(STRATA_HIP_GFX906)
+    if (do_bench && bad == 0) bench_head_ops(s);   // times argmax_rows
+#endif
     (void) cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

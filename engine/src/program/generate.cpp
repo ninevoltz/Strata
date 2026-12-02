@@ -4798,16 +4798,22 @@ int main(int argc, char** argv) {
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
-    {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
-        // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
+    {   // #1728: the wave64 compat build's (gfx906, gfx908) kernels assume 64-lane waves; on a wave32 card they
+        // would fault or give wrong numbers, so say so before the first launch (the ready-made wave32 engine is
+        // the one for those cards)
         int n_dev = 0;
+#if defined(STRATA_HIP_GFX908)
+        constexpr const char* const k_wave64_build = "gfx908 (wave64, STRATA_HIP_GFX908)";
+#else
+        constexpr const char* const k_wave64_build = "gfx906 (wave64, STRATA_HIP_GFX906)";
+#endif
         if (cudaGetDeviceCount(&n_dev) == cudaSuccess) {
             for (int d = 0; d < n_dev; ++d) {
                 cudaDeviceProp wp{};
                 if (cudaGetDeviceProperties(&wp, d) == cudaSuccess && wp.warpSize != 64) {
-                    std::fprintf(stderr, "strata generate: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
+                    std::fprintf(stderr, "strata generate: this engine was built for %s, but GPU %d "
                                          "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
-                                         "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
+                                         "(HIP_VISIBLE_DEVICES)\n", k_wave64_build, d, wp.name, wp.warpSize);
                     return 2;
                 }
             }

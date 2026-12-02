@@ -99,9 +99,21 @@ option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 # separate from STRATA_ENABLE_HIP (the wave32 RDNA backend): with it on, STRATA_ENABLE_CUDA is on and
 # STRATA_ENABLE_HIP stays off, so every "CUDA" branch of the tree is the one taken.
 option(STRATA_HIP_GFX906 "Build the CUDA targets for AMD gfx906 through HIP (wave64 compat layer)" OFF)
+option(STRATA_HIP_GFX908 "Build the CUDA targets for AMD gfx908 (Instinct MI100) through HIP (the wave64 compat layer, as gfx906)" OFF)
+# gfx908 (CDNA1, Instinct MI100) runs 64-lane wavefronts like gfx906, so it takes the same wave64 compat build: the
+# option turns STRATA_HIP_GFX906 on, and STRATA_HIP_GFX906 stays the tree-wide marker of that build (every one of
+# its uses says "this is the wave64 compat build"; the kernels tuned for gfx906 hardware check the card's name at
+# run time and decline gfx908 - gfx_arch_is in qsa_decode_attn.cu).  What differs per option is only the default
+# codegen architecture, the extra STRATA_HIP_GFX908 definition (the start-up message) and the message below.
+if(STRATA_HIP_GFX908)
+  if(STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "STRATA_HIP_GFX908 and STRATA_ENABLE_HIP are separate backends; enable only one")
+  endif()
+  set(STRATA_HIP_GFX906 ON CACHE BOOL "" FORCE)
+endif()
 if(STRATA_HIP_GFX906)
   if(STRATA_ENABLE_HIP)
-    message(FATAL_ERROR "STRATA_HIP_GFX906 and STRATA_ENABLE_HIP are separate backends; enable only one")
+    message(FATAL_ERROR "STRATA_HIP_GFX906 / STRATA_HIP_GFX908 and STRATA_ENABLE_HIP are separate backends; enable only one")
   endif()
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
