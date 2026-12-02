@@ -151,21 +151,29 @@ int run_case(const T& t, int n_in, int n_out, int seed) {
         cudaMemcpy(gh.data(), dh, welems * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(gb.data(), db, welems * 2, cudaMemcpyDeviceToHost);
         double num = 0, den = 0;
-        size_t d32 = 0, d16 = 0, dbf = 0;
+        size_t d32 = 0, d16 = 0, dbf = 0, zflip = 0;
         for (size_t i = 0; i < welems; ++i) {
             num += std::fabs((double) gf[i] - wd[i]);
             den += std::fabs((double) wd[i]);
             d32 += std::memcmp(&gf[i], &wd[i], 4) != 0;
-            d16 += gh[i] != ggml_fp32_to_fp16(wd[i]);
+            const uint16_t h16 = ggml_fp32_to_fp16(wd[i]);
+            d16 += gh[i] != h16;
+            if (gh[i] != h16 && (gh[i] ^ h16) == 0x8000u) ++zflip;   // +-0: the same number, one bit apart
             dbf += gb[i] != bf16_rne(wd[i]);
         }
         const double e32 = num / (den + 1e-30);
         // f32: a rounding at most (fused multiply-adds); f16/bf16: the rounded to_float, or one step off where the f32 differs
         const bool ok32 = e32 < 1e-6;
+#if defined(STRATA_HIP_GFX906)
+        // wave64: the dequant kernel can hand back +0 where ggml's to_float gives -0 (the same number; only a bit
+        // differs).  Measured on gfx908: every Q3_K/Q6_K f16 difference is the zero's sign - see docs/AMD_HIP.md.
+        const bool ok16 = (d16 - zflip) <= d32 && dbf <= d32;
+#else
         const bool ok16 = d16 <= d32 && dbf <= d32;
+#endif
         if (!ok32 || !ok16) ++fails;
-        std::snprintf(line, sizeof line, " dequant f32 rel %.1e (%zu of %zu bits differ), f16 %zu / bf16 %zu differ", e32, d32, welems,
-                      d16, dbf);
+        std::snprintf(line, sizeof line, " dequant f32 rel %.1e (%zu of %zu bits differ), f16 %zu / bf16 %zu differ%s%zu", e32, d32, welems,
+                      d16, dbf, zflip ? ", +-0 flips " : "", zflip);
         res += line;
     }
     cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy); cudaFree(df); cudaFree(dh); cudaFree(db);

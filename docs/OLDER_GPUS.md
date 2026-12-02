@@ -42,6 +42,7 @@ too and cannot hold any of the model.
 | RX 5700, 6 GB RX 5600 (RDNA1) | gfx1010 | as above; a 6 GB card leaves about 50 expert slots |
 | Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; builds with 0 errors, untested on hardware |
 | Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON` |
+| Instinct MI100 | gfx908 (wave64) | setup `--backend hip` (Linux) or by hand: `-DSTRATA_HIP_GFX908=ON` |
 
 ### Maxwell (sm_52)
 
@@ -305,6 +306,10 @@ Setup does not build these. Build by hand and run `terminal/serve/server.py` wit
   -DCMAKE_HIP_ARCHITECTURES=gfx906` (not `STRATA_ENABLE_HIP`). Current ROCm no longer ships gfx906 libraries; the reporter used a
   community ROCm 7.14 image. Recipe, kernels and measurements:
   [AMD_HIP.md](AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source).
+- **gfx908** (Instinct MI100, wave64): the same compat build, `-DSTRATA_HIP_GFX908=ON` (it turns `STRATA_HIP_GFX906`
+  on too and defaults the codegen to gfx908). AMD's multi-arch ROCm 7.14 line ships gfx908 libraries
+  (`amdrocm-core7.14-gfx908`). Recipe and notes:
+  [AMD_HIP.md](AMD_HIP.md#gfx908-instinct-mi100-wave64-built-from-source).
 - **gfx1012** (RX 5500 XT): the wave32 backend, `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1012`. HIP 5.7 (Ubuntu's
   packages) works: older hipBLAS is used through rocBLAS, legacy HIP names and the missing `__syncwarp` are version-gated, and
   RDNA1's missing signed dot4 uses llama.cpp's SDWA sequence (`-DSTRATA_GFX1012_PORTABLE_DOT=ON`: the portable one).

@@ -69,14 +69,19 @@ class KfdDetection(unittest.TestCase):
         self.assertEqual(setup.amd_gpus(str(self.root)), [])
 
     def test_rocm_index_per_family(self):
-        # gfx906 (Instinct MI50 / MI60 / Radeon VII) is the one supported arch without wheels: it runs from a source
-        # build on a system ROCm 6.x, not driven by setup (docs/AMD_HIP.md, the gfx906 section)
+        # gfx906 (Instinct MI50 / MI60 / Radeon VII) and gfx908 (Instinct MI100) are the supported archs without
+        # wheels: they run from a source build on a system ROCm with libraries for the card - gfx908 the build
+        # setup drives (test_hip_engine_defs_wave64), gfx906 the one its docs section gives by hand
+        # (docs/AMD_HIP.md, the gfx906 / gfx908 sections)
         for arch in setup.AMD_ARCHS:
-            if arch == "gfx906":
+            if arch in ("gfx906", "gfx908"):
                 continue
             self.assertIn(arch, setup.ROCM_INDEXES)
         self.assertNotIn("gfx906", setup.ROCM_INDEXES)
+        self.assertNotIn("gfx908", setup.ROCM_INDEXES)
         self.assertIsNone(setup.amd_problem({"arch": "gfx906"}))
+        self.assertIsNone(setup.amd_problem({"arch": "gfx908"}))
+        self.assertIn("gfx908", setup.AMD_CARDS)
         self.assertTrue(setup.ROCM_INDEXES["gfx1101"].endswith("/gfx110X-dgpu/"))
         self.assertTrue(setup.ROCM_INDEXES["gfx1200"].endswith("/gfx120X-all/"))
         self.assertEqual(setup.ROCM_INDEXES["gfx1101"], setup.ROCM_INDEXES["gfx1100"])
@@ -87,6 +92,13 @@ class KfdDetection(unittest.TestCase):
         # #1375: the RX 6600 / 6600 XT / 6650 XT (gfx1032) takes the same RDNA2 wheels and dp4a path as gfx1030/gfx1031
         self.assertEqual(setup.ROCM_INDEXES["gfx1032"], setup.ROCM_INDEXES["gfx1030"])
         self.assertIsNone(setup.amd_problem({"arch": "gfx1032"}))
+
+    def test_hip_engine_defs_wave64(self):
+        # gfx908 (MI100) compiles the CUDA-shaped wave64 compat build: that one flag alone, never
+        # STRATA_ENABLE_HIP (engine/CMakeLists.txt refuses the pair - it is the wave32 backend); RDNA stays as it was
+        self.assertEqual(setup.hip_engine_defs(["gfx908"]), ["-DSTRATA_HIP_GFX908=ON"])
+        self.assertEqual(setup.hip_engine_defs(["gfx1100"]),
+                         ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_Q6K_EXPERTS=ON"])
 
 
 class Rx6000Detection(KfdDetection):

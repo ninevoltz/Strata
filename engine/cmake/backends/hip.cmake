@@ -3,10 +3,16 @@
 # Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
 # their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
 
-# HIP for gfx906 through the CUDA compat layer: the toolchain and the CUDA:: stand-in targets
+# HIP for AMD wave64 data-center cards through the CUDA compat layer: the toolchain and the CUDA:: stand-in targets.
+# gfx906 (MI50 / MI60 / Radeon VII) by default; STRATA_HIP_GFX908 (Instinct MI100) takes the same layer and defaults
+# to gfx908 (CMAKE_HIP_ARCHITECTURES set by hand wins over both).
 macro(strata_hip_gfx906_toolchain)
   if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures" FORCE)
+    if(STRATA_HIP_GFX908)
+      set(CMAKE_HIP_ARCHITECTURES gfx908 CACHE STRING "HIP architectures" FORCE)
+    else()
+      set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures" FORCE)
+    endif()
   endif()
   enable_language(HIP)
   find_package(hip REQUIRED)
@@ -20,7 +26,10 @@ macro(strata_hip_gfx906_toolchain)
   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
-  message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
+  if(STRATA_HIP_GFX908)
+    add_compile_definitions(STRATA_HIP_GFX908=1)   # the start-up messages name the arch this build was compiled for
+  endif()
+  message(STATUS "Strata: HIP (wave64 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)
   set(_strata_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -132,8 +141,11 @@ endmacro()
 # HIP gfx906: every CUDA source of the tree compiled as HIP
 macro(strata_hip_gfx906_sources)
 if(STRATA_HIP_GFX906)
-  file(GLOB_RECURSE _strata_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/*.cu
-       ${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/*.cu)
+  # src/ and bench/ hold the engine's sources; tests/ the .cu test targets the CUDA test macros still register in
+  # this config (prefill_decode_golden, hc_q8_stream_test, ...): without the HIP language on them, CMake knows no
+  # language for a .cu here and links an executable with no objects.  The property is harmless on files no target uses.
+  file(GLOB_RECURSE _strata_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cu
+       ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/*.cu)
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
 endif()
 

@@ -47,15 +47,39 @@ struct Value {
     std::vector<Value> a;
     std::vector<std::pair<std::string, Value>> o;
 
-    const Value* get(const std::string& key) const {
-        if (type != Object) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
-    double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
-    bool bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
-    std::string str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
+    Value() = default;
+    // the copy/move/destructor are DECLARED here and defaulted AFTER the struct (below): the two self-referential
+    // containers above need Value to be complete, and clang (the wave64 compat build's host compiler, docs/AMD_HIP.md)
+    // instantiates the implicit ones while Value is still incomplete where GCC does not
+    Value(const Value&);
+    Value(Value&&);
+    Value& operator=(const Value&);
+    Value& operator=(Value&&);
+    ~Value();
+
+    const Value* get(const std::string& key) const;
+    double num_or(const std::string& key, double d) const;
+    bool bool_or(const std::string& key, bool d) const;
+    std::string str_or(const std::string& key, const std::string& d) const;
 };
+
+inline Value::~Value() {}
+inline Value::Value(const Value&) = default;
+inline Value::Value(Value&&) = default;
+inline Value& Value::operator=(const Value&) = default;
+inline Value& Value::operator=(Value&&) = default;
+
+// defined AFTER the struct: their bodies use the vector of std::pair<string, Value> above, which needs Value to be
+// complete - a use INSIDE the class is accepted by GCC but rejected by clang (the wave64 compat build compiles host
+// code with ROCm's clang, docs/AMD_HIP.md), where the member-body instantiation sees pair<string, Value> incomplete.
+inline const Value* Value::get(const std::string& key) const {
+    if (type != Object) return nullptr;
+    for (const auto& kv : o) if (kv.first == key) return &kv.second;
+    return nullptr;
+}
+inline double Value::num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
+inline bool Value::bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
+inline std::string Value::str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
 
 class Parser {
 public:

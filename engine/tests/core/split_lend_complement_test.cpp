@@ -52,6 +52,24 @@ extern "C" cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned f) {
 }
 extern "C" cudaError_t __wrap_cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
 
+#if defined(STRATA_HIP_GFX906)
+// the compat build's call sites are hipMalloc/hipMemcpy/... (hip_compat maps the names); cmake wraps those names
+// here too and these forwarders hand them to the same mocks above.  cudaError_t and friends are the hip types there.
+extern "C" cudaError_t __wrap_hipMalloc(void** p, size_t n) { return __wrap_cudaMalloc(p, n); }
+extern "C" cudaError_t __wrap_hipFree(void* p) { return __wrap_cudaFree(p); }
+extern "C" cudaError_t __wrap_hipMemset(void* d, int v, size_t n) { return __wrap_cudaMemset(d, v, n); }
+extern "C" cudaError_t __wrap_hipMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind k) { return __wrap_cudaMemcpy(d, s, n, k); }
+extern "C" cudaError_t __wrap_hipMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t st) { return __wrap_cudaMemcpyAsync(d, s, n, k, st); }
+extern "C" cudaError_t __wrap_hipStreamSynchronize(cudaStream_t st) { return __wrap_cudaStreamSynchronize(st); }
+extern "C" cudaError_t __wrap_hipDeviceSynchronize(void) { return __wrap_cudaDeviceSynchronize(); }
+extern "C" cudaError_t __wrap_hipGetLastError(void) { return __wrap_cudaGetLastError(); }
+extern "C" cudaError_t __wrap_hipGetDevice(int* d) { return __wrap_cudaGetDevice(d); }
+extern "C" cudaError_t __wrap_hipSetDevice(int d) { return __wrap_cudaSetDevice(d); }
+extern "C" cudaError_t __wrap_hipMemGetInfo(size_t* f, size_t* t) { return __wrap_cudaMemGetInfo(f, t); }
+extern "C" cudaError_t __wrap_hipHostAlloc(void** p, size_t n, unsigned fl) { return __wrap_cudaHostAlloc(p, n, fl); }
+extern "C" cudaError_t __wrap_hipFreeHost(void* p) { return __wrap_cudaFreeHost(p); }
+#endif
+
 namespace fs = std::filesystem;
 
 namespace {

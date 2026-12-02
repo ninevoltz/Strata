@@ -26,6 +26,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu:
   # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
   add_executable(strata-load src/core/load_main.cpp)
+  # pinned.cu's STRATA_NUMA_ARENA slice placement (Linux) calls kernels/cpu's expert_layout(); targets that link
+  # strata_core without strata_engine need that library for it
   target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
 
   add_executable(strata-concurrent src/core/concurrent_main.cpp)
@@ -372,6 +374,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize
         -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice
         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
+      if(STRATA_HIP_GFX906)
+        # the compat build compiles the engine's cuda* calls to hip* names (strata/platform/hip_compat), so the same
+        # mocks must be wrapped under those names too - the __wrap_hip* forwarders live in the test.
+        target_link_options(split_lend_complement_test PRIVATE
+          -Wl,--wrap=hipMalloc -Wl,--wrap=hipFree -Wl,--wrap=hipMemset -Wl,--wrap=hipMemcpy
+          -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipStreamSynchronize -Wl,--wrap=hipDeviceSynchronize
+          -Wl,--wrap=hipGetLastError -Wl,--wrap=hipGetDevice -Wl,--wrap=hipSetDevice
+          -Wl,--wrap=hipMemGetInfo -Wl,--wrap=hipHostAlloc -Wl,--wrap=hipFreeHost)
+      endif()
       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     endif()
@@ -821,14 +832,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
     target_include_directories(mmvq_il_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mmvq_il_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    add_test(NAME mmvq_il_parity COMMAND mmvq_il_parity)
-    # sm_89's opt-in tables (#3453, STRATA_MMVQ_IL_89=1): the table check only (no case matches MMVQ_IL_ONLY)
-    add_test(NAME mmvq_il_parity_89table COMMAND mmvq_il_parity)
-    set_tests_properties(mmvq_il_parity_89table PROPERTIES ENVIRONMENT "STRATA_MMVQ_IL_89=1;MMVQ_IL_ONLY=no-such-case")
-    # the opt-in STRATA_MMVQ_IL_PF kernels (hoisted group loads, exact integer forms): every variant bit-checked against
-    # native_mmvq for every type, shape, T and rows choice
-    add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
-    set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+    if(NOT STRATA_HIP_GFX906)
+      # native_q8_1_interleave and its opt-in tables are CUDA kernels; the wave64 compat build refuses the call
+      # (std::invalid_argument), so there is nothing to agree with there.
+      add_test(NAME mmvq_il_parity COMMAND mmvq_il_parity)
+      # sm_89's opt-in tables (#3453, STRATA_MMVQ_IL_89=1): the table check only (no case matches MMVQ_IL_ONLY)
+      add_test(NAME mmvq_il_parity_89table COMMAND mmvq_il_parity)
+      set_tests_properties(mmvq_il_parity_89table PROPERTIES ENVIRONMENT "STRATA_MMVQ_IL_89=1;MMVQ_IL_ONLY=no-such-case")
+      # the opt-in STRATA_MMVQ_IL_PF kernels (hoisted group loads, exact integer forms): every variant bit-checked against
+      # native_mmvq for every type, shape, T and rows choice
+      add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
+      set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+    endif()
     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
     # no model; --bench adds old/new timings)
     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
@@ -1326,6 +1341,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
+    # the arena's NUMA slice placement in pinned.cu calls kernels/cpu's expert_layout() (see strata-load above)
     target_link_libraries(pinned_shared_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
   endif()
