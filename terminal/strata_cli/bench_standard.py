@@ -871,18 +871,23 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                       or (str(props.get("build_info", "")).replace("Strata ", "") or None))
 
     plan = plan or {}
+    run_config = plan.get("config") if isinstance(plan.get("config"), dict) else None
     options = facts.parse_options(plan["engine_argv"]) if plan.get("engine_argv") else None
     model_paths = [str(props.get("model_path") or "")] + [str(v) for v in (plan.get("engine_argv") or [])]
     files = facts.model_files_from([p for p in model_paths if p]) if hash_model else []
     model_dir = files[0].parent if files else None
-    selected = facts.gpu_selection(plan.get("config"), plan.get("engine_argv"))
+    selected = facts.gpu_selection(run_config, plan.get("engine_argv"))
     template_text = props.get("chat_template") if isinstance(props.get("chat_template"), str) else None
+    engine_build = facts.engine_build_runtime(plan.get("engine_exe"))
 
+    # the backend says which vendor's cards this run drives: on a PC with a GeForce beside Instinct cards the HIP run
+    # sits on the AMD ones, and the two vendors number their cards separately
     hardware_block, machine_facts = facts.hardware(why, selected=selected, served_gpu=served_gpu, model_dir=model_dir,
-                                                   declared_background=list(declared.get("background") or []))
+                                                   declared_background=list(declared.get("background") or []),
+                                                   backend=(run_config or {}).get("backend"), engine_build=engine_build)
     software_block = facts.software(why, machine_facts, engine_version=engine_version,
                                     build_options=declared.get("build_options"),
-                                    engine_build=facts.engine_build_runtime(plan.get("engine_exe")))
+                                    engine_build=engine_build)
     model_block = facts.model(why, props=props, status=status, files=files, declared=declared, log=log)
     template_ref = {"path": "provenance/chat_template.jinja", "sha256": facts.sha256_text(template_text)} if template_text else None
     configuration_block, other_options = facts.configuration(

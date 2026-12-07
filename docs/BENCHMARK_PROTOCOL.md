@@ -332,9 +332,14 @@ for a source build. The drivers and the CUDA version come from `nvidia-smi` (or 
 driver key), read on the machine that runs the engine. ROCm 7 and newer ship `amd-smi` and no `rocm-smi`: the card's
 name is that tool's `static --asic` market name, its memory is the amdgpu sysfs file of the PCI address `amd-smi list`
 reports, and the `rocm` runtime entry is the version file inside the ROCm install (`amd-smi -h` prints the same
-version). Where the kernel builds amdgpu in there is no driver version to read, and `gpu-driver` stays null with a
+version). Where only the older `rocm-smi` exists, each card's memory comes from its `--showmeminfo vram` line.
+Where the kernel builds amdgpu in there is no driver version to read, and `gpu-driver` stays null with a
 reason. When the server can only name a vendor, because the amdgpu `product_name` is empty on some cards, the card the
-local probe named is kept instead.
+local probe named is kept instead. On a PC with both vendors of cards (a GeForce beside Instinct cards) both tools are
+read, and the run's `backend` picks the family it reports: `hip` the AMD cards with the `rocm` runtime, `cuda` the
+NVIDIA cards with the `cuda` entry; the engine's build stamp says the same when an older config names no backend. The
+two vendors number their cards separately, so `--gpu` numbers index the cards of that family. With nothing to go on -
+`metal`, `sycl`, a CPU run or an old config - the NVIDIA cards are still read first.
 
 Except for typed objects, arrays, numbers and booleans identified above, identity and descriptive fields are
 strings (or null with a reason where unavailable). Empty configuration objects mean no relevant options;

@@ -523,14 +523,58 @@ def cpu_name() -> str | None:
     return platform.processor() or None
 
 
-def gpu_info_local() -> dict:
+NVIDIA_NAME = re.compile(r"(?i)\b(nvidia|geforce|tesla|quadro|rtx|gtx)\b")
+AMD_NAME = re.compile(r"(?i)\b(amd|radeon|instinct)\b")
+
+
+def gpu_vendor(card: dict) -> str:
+    """'nvidia', 'amd' or 'other' for a card the probes read: the probe's own vendor tag, or a word of the card's name
+    (a card dict written by an older run or handed in by a test carries no tag)."""
+    tag = str(card.get("vendor") or "").lower()
+    if tag in ("nvidia", "amd"):
+        return tag
+    name = str(card.get("name") or "")
+    if NVIDIA_NAME.search(name):
+        return "nvidia"
+    if AMD_NAME.search(name):
+        return "amd"
+    return "other"
+
+
+# The card vendor each of Strata's backends drives: the config's `backend` says which one serve started the engine
+# with (strata_cli/cli.py names the five).  metal and sycl stay out - the tools here read neither Apple's nor Intel's
+# cards, so those runs keep every card the PC has and the server's own card names.
+BACKEND_VENDOR = {"hip": "amd", "cuda": "nvidia"}
+
+
+def run_vendor(cfg: dict | None, build: dict | None = None) -> str | None:
+    """The vendor whose cards a run uses, from the config's `backend` or - when it says nothing - from the engine's
+    BUILD.json (a `rocm`/`cuda` toolkit, gfx or sm_ archs).  None when neither says."""
+    backend = str((cfg or {}).get("backend") or "").strip().lower()
+    if backend in ("cpu", "metal", "sycl"):
+        return None
+    if backend in BACKEND_VENDOR:
+        return BACKEND_VENDOR[backend]
+    build = build or {}
+    archs = " ".join(str(a) for a in (build.get("archs") or [])).lower()
+    source = str(build.get("source") or "").lower()
+    if build.get("rocm") or "gfx" in archs or "hip" in source or "rocm" in source:
+        return "amd"
+    if build.get("cuda") or "sm_" in archs or "cuda" in source:
+        return "nvidia"
+    return None
+
+
+def nvidia_cards() -> list[dict]:
+    """NVIDIA's cards, as nvidia-smi numbers them (the whole detail line when the driver answers it)."""
     out = run_cmd(["nvidia-smi", "--query-gpu=name,memory.total,driver_version,power.limit,power.draw,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.gpu",
                    "--format=csv,noheader,nounits"])
     gpus = []
     for line in out.splitlines():
         p = [x.strip() for x in line.split(",")]
         if len(p) >= 3:
-            g = {"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None, "driver": p[2]}
+            g = {"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None, "driver": p[2],
+                 "vendor": "nvidia"}
             if len(p) >= 9:
                 g.update({"power_limit_w": p[3], "power_draw_w": p[4], "pcie": f"gen{p[5]} x{p[6]}",
                           "pstate": p[7], "temp_c": p[8]})
@@ -540,64 +584,111 @@ def gpu_info_local() -> dict:
         for line in out.splitlines():
             p = [x.strip() for x in line.split(",")]
             if len(p) >= 3:
-                gpus.append({"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None, "driver": p[2]})
-    info = {"gpus": gpus}
-    head = run_cmd(["nvidia-smi"])
-    m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", head)
-    if m:
-        info["cuda"] = m.group(1)
-    if not gpus:
-        rocm = run_cmd(["rocm-smi", "--showproductname"])
-        names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
-        info["gpus"] = [{"name": n.strip(), "vram_mib": None, "driver": None} for n in names]
-        v = run_cmd(["rocm-smi", "--showdriverversion"])
-        m2 = re.search(r"Driver version:\s*(\S+)", v)
-        if m2:
-            info["rocm_driver"] = m2.group(1)
-    if not info["gpus"] and os.name != "nt":
-        # ROCm 7 and newer ship `amd-smi` and no `rocm-smi`, so a Radeon wrote the server's vendor stub ("AMD
-        # Radeon", `...-community-unknown-...`) and `GPU driver: not read`. `static --asic` gives the marketing
-        # name, `static --driver` the kernel driver's version, the PCI address only comes from `amd-smi list` and
-        # the VRAM size is the amdgpu driver's sysfs file for that address (same probe as strata_cli/bench_facts.py).
-        def amd_json(args):
+                gpus.append({"name": p[0], "vram_mib": int(float(p[1])) if p[1].replace(".", "").isdigit() else None,
+                             "driver": p[2], "vendor": "nvidia"})
+    return gpus
+
+
+def rocm_version() -> str | None:
+    """ROCm's own version, which `rocm-smi --showdriverversion` used to report with the driver: the install's version
+    file, or what `amd-smi -h` prints (same probe as strata_cli/bench_facts.py)."""
+    for base in (os.environ.get("ROCM_PATH", ""), "/opt/rocm"):
+        if not base:
+            continue
+        for sub in (".info/version", "core/.info/version"):
             try:
-                return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
-            except ValueError:                               # noqa: BLE001 - a report without the card's name is a report
-                return []
-        try:
-            bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
-        except ValueError:
-            bdf = {}
-        drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
-        cards = []
-        for e in amd_json(["--asic"]):
-            name = ((e.get("asic") or {}).get("market_name") or "").strip()
-            if not name:
+                found = (Path(base) / sub).read_text(encoding="utf-8").strip()
+            except OSError:
                 continue
-            d = drv.get(e.get("gpu"), "")
-            d = d if d.upper() not in ("", "N/A") else None
-            if d:
-                info["rocm_driver"] = info.get("rocm_driver") or d
-            vram = None
-            for dev in Path("/sys/class/drm").glob("card[0-9]*/device"):
-                try:
-                    if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
-                        vram = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip()) >> 20
-                except (OSError, ValueError):
-                    pass
-            cards.append({"name": name, "vram_mib": vram, "driver": d})
-        info["gpus"] = cards
-    if not info["gpus"] and os.name == "nt":
-        # #1587: Windows with only an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
-        # names the card, its VRAM and its driver (the run was labelled "CPU only" before)
+            if found:
+                return found
+    m = re.search(r"ROCm version:\s*([\d.]+)", run_cmd(["amd-smi", "-h"]))
+    return m.group(1) if m else None
+
+
+def amd_smi_cards() -> list[dict]:
+    """AMD's cards from `amd-smi`, the richer of the two AMD tools and the only one on ROCm 7 and newer, which ships
+    no `rocm-smi`.  `static --asic` gives the marketing name and the gfx arch, `static --driver` the kernel driver's
+    version, the PCI address only comes from `amd-smi list` and the VRAM size is the amdgpu driver's sysfs file for
+    that address (same probe as strata_cli/bench_facts.py)."""
+    def amd_json(args):
+        try:
+            return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
+        except ValueError:                               # noqa: BLE001 - a report without the card's name is a report
+            return []
+    try:
+        bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
+    except ValueError:
+        bdf = {}
+    drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
+    cards = []
+    for e in amd_json(["--asic"]):
+        name = ((e.get("asic") or {}).get("market_name") or "").strip()
+        if not name:
+            continue
+        d = drv.get(e.get("gpu"), "")
+        d = d if d.upper() not in ("", "N/A") else None
+        vram = None
+        for dev in Path("/sys/class/drm").glob("card[0-9]*/device"):
+            try:
+                if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
+                    vram = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip()) >> 20
+            except (OSError, ValueError):
+                pass
+        cards.append({"name": name, "vram_mib": vram, "driver": d, "vendor": "amd"})
+    return cards
+
+
+def rocm_smi_cards() -> tuple[list[dict], str | None]:
+    """The older ROCm answer (`rocm-smi`, gone on ROCm 7+): the names from `--showproductname` in GPU[i] order, one
+    amdgpu driver version for all of them, and each card's VRAM from `--showmeminfo vram`."""
+    rocm = run_cmd(["rocm-smi", "--showproductname"])
+    names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
+    total = {g: int(b) for g, b in re.findall(r"GPU\[(\d+)\]\s*:\s*VRAM Total Memory \(B\):\s*(\d+)",
+                                              run_cmd(["rocm-smi", "--showmeminfo", "vram"]))}
+    driver = None
+    m = re.search(r"Driver version:\s*(\S+)", run_cmd(["rocm-smi", "--showdriverversion"]))
+    if m:
+        driver = m.group(1)
+    cards = [{"name": n.strip(), "vram_mib": (total[str(i)] >> 20) if total.get(str(i)) else None,
+              "driver": driver, "vendor": "amd"} for i, n in enumerate(names)]
+    return cards, driver
+
+
+def amd_cards() -> tuple[list[dict], str | None]:
+    """AMD's cards and the driver version they run on: `amd-smi` when it lists them, `rocm-smi` otherwise, and on
+    Windows the display class in the registry (#1587: a machine with only an AMD card has neither tool, and the run
+    was labelled "CPU only" before)."""
+    if os.name == "nt":
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from serve.telemetry import windows_amd_cards
-            info["gpus"] = [{"name": c["name"], "vram_mib": (c["vram_bytes"] >> 20) if c["vram_bytes"] else None,
-                             "driver": c["driver"]} for c in windows_amd_cards()]
+            return [{"name": c["name"], "vram_mib": (c["vram_bytes"] >> 20) if c["vram_bytes"] else None,
+                     "driver": c["driver"], "vendor": "amd"} for c in windows_amd_cards()], None
         except Exception:   # noqa: BLE001 - a report without the card's name is still a report
-            pass
+            return [], None
+    cards = amd_smi_cards()
+    if cards:
+        return cards, next((c["driver"] for c in cards if c["driver"]), None)
+    return rocm_smi_cards()
+
+
+def gpu_info_local() -> dict:
+    """Every graphics card of this PC, each tagged with its vendor: NVIDIA's from `nvidia-smi`, AMD's from `amd-smi`
+    or `rocm-smi`.  Both vendors are read, not only the first tool that answers: a GeForce beside four Instinct cards
+    ran the HIP backend on the AMD cards while the report named the GeForce and its CUDA driver."""
+    cards = nvidia_cards()
+    info = {"gpus": cards, "cuda": None, "rocm_driver": None}
+    head = run_cmd(["nvidia-smi"])
+    m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", head)
+    if m:
+        info["cuda"] = m.group(1)
+    amd, amd_driver = amd_cards()
+    info["gpus"] = cards + amd
+    info["rocm_driver"] = amd_driver
+    if amd and os.name != "nt":      # ROCm's version files are the Linux install's (same guard as strata_cli/bench_facts.py)
+        info["rocm"] = rocm_version()
     return info
 
 
@@ -724,12 +815,20 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     eng = metrics.get("engine") or {}
     local = gpu_info_local()
     view = config_view(cfg) if cfg else {}
+    build = engine_build(cfg)
+    want = run_vendor(view, build)
+    # the cards of the vendor the run's backend drives: a PC with a GeForce beside Instinct cards numbers its cards
+    # twice (nvidia-smi's 0 and the HIP runtime's 0), so the config's card numbers have to index the AMD list on a HIP
+    # run - and the GeForce must not stand in for the cards the model never touched
+    pool = local["gpus"]
+    if want:
+        pool = [g for g in pool if gpu_vendor(g) == want] or pool
     # #1985: only the GPUs the engine uses - the config's / --gpu selection; with none given the engine runs on one card
     # (the one the server reports), not on every card the PC has
-    used = local["gpus"]
+    used = pool
     sel = gpu_selection(cfg, gpu_arg)
     if sel:
-        used = [local["gpus"][i] for i in sel if 0 <= i < len(local["gpus"])] or used
+        used = [pool[i] for i in sel if 0 <= i < len(pool)] or pool
     elif len(used) > 1 and static.get("gpu_name"):
         named = [g for g in used if g["name"] == static["gpu_name"]]
         used = named[:1] or used[:1]
@@ -749,14 +848,22 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
         local = {**local, "cuda": None}            # the PC's CUDA belongs to cards the engine did not use
     elif used and used[0].get("vram_mib"):
         vram_mib = sum(g.get("vram_mib") or 0 for g in used)
+    # which vendor's cards the report ended up naming, and the runtime that goes with them: the PC's CUDA ceiling
+    # belongs to the GeForce the HIP run never opened, and the ROCm version belongs beside the AMD cards
+    vendor = want or (gpu_vendor(used[0]) if used else
+                      (gpu_vendor({"name": gpu_names[0]}) if gpu_names else None))
+    cuda = None if vendor == "amd" else local.get("cuda")
+    rocm = local.get("rocm") if vendor in (None, "amd") else None
     n_ctx = None
     for d in models.get("data") or []:
         n_ctx = (d.get("meta") or {}).get("n_ctx") or n_ctx
     n_ctx = n_ctx or (props.get("default_generation_settings") or {}).get("n_ctx")
     return {
-        "gpu": gpu_names, "gpu_vram_mib": vram_mib, "gpu_driver": (used[0].get("driver") if used else local.get("rocm_driver")),
-        "gpu_detail": [{k: v for k, v in g.items() if k not in ("name", "vram_mib", "driver")} for g in used] or None,
-        "cuda": local.get("cuda"), "engine_build": engine_build(cfg),
+        "gpu": gpu_names, "gpu_vram_mib": vram_mib, "gpu_vendor": vendor,
+        "gpu_driver": (used[0].get("driver") if used else local.get("rocm_driver")),
+        "gpu_detail": [d for d in ({k: v for k, v in g.items() if k not in ("name", "vram_mib", "driver", "vendor")}
+                                   for g in used) if d] or None,
+        "cuda": cuda, "rocm": rocm, "engine_build": build,
         "cpu": static.get("cpu_name") or cpu_name(), "cpu_cores": static.get("cores"),
         "storage": storage_info(),
         "cpu_threads": static.get("threads") or os.cpu_count(), "ram_gib": total_ram_gib(),
@@ -935,6 +1042,18 @@ def render_readme(res: dict) -> str:
     gpu = " + ".join(mc.get("gpu") or []) or "CPU only"
     vram = f"{mc['gpu_vram_mib'] / 1024:.0f} GiB VRAM" if mc.get("gpu_vram_mib") else "VRAM not read"
     model = (model_label(mc) if mc.get("model") else mc.get("quant")) or "model not read"
+    runtime = (f"ROCm: {mc.get('rocm') or 'not read'}" if mc.get("gpu_vendor") == "amd"
+               else f"CUDA (driver supports up to): {mc.get('cuda') or 'not read'}")
+    eb = mc.get("engine_build") or {}
+    if mc.get("gpu_vendor") == "amd":
+        # the toolkit the engine was built with, from BUILD.json beside it: a ROCm engine for gfx908 is worth naming,
+        # and it is the fact nvidia-smi's CUDA ceiling never told
+        toolkit = f"ROCm {eb['rocm']}" if eb.get("rocm") else ""
+        archs = " + ".join(eb.get("archs") or [])
+        desc = f"{toolkit} ({archs})" if toolkit and archs else (toolkit or archs)
+        build_note = f"; engine built for {desc}" if desc else ""
+    else:
+        build_note = f"; engine built for CUDA {eb['cuda']}" if eb.get("cuda") else ""
     L = [f"# Community benchmark on {gpu}", "",
          f"Measured on {res['date']} with `tools/strata_bench.py` (suite {SCHEMA}, {p['runs']} runs per test, medians with ranges). "
          f"Speeds are the engine's own timings; first-token times are measured by the client over HTTP. Speed only: no "
@@ -943,9 +1062,7 @@ def render_readme(res: dict) -> str:
          f"- GPU and VRAM: {gpu}, {vram}",
          f"- CPU: {mc.get('cpu') or 'not read'} ({mc.get('cpu_cores') or '?'} cores, {mc.get('cpu_threads') or '?'} threads); "
          f"installed RAM: {mc.get('ram_gib') or '?'} GiB; storage: {mc.get('storage') or 'not read'}",
-         f"- OS: {mc.get('os')}; GPU driver: {mc.get('gpu_driver') or 'not read'}; "
-         f"CUDA (driver supports up to): {mc.get('cuda') or 'not read'}"
-         + (f"; engine built for CUDA {(mc.get('engine_build') or {}).get('cuda')}" if (mc.get('engine_build') or {}).get('cuda') else ""),
+         f"- OS: {mc.get('os')}; GPU driver: {mc.get('gpu_driver') or 'not read'}; {runtime}{build_note}",
          f"- Strata: project {mc.get('strata_version') or '?'}, commit {mc.get('strata_commit') or 'not a git checkout'}; "
          f"engine {mc.get('engine_version') or 'not read'}"]
     for g in (mc.get("gpu_detail") or []):
@@ -1006,7 +1123,7 @@ def render_readme(res: dict) -> str:
     L += ["", "Per-request data: `results.json`. Engine log lines from the start: `engine-log-excerpt.txt` (when this run started the server).", "",
           "## Correctness and limitations", "",
           "Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. "
-          "Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. "
+          "Machine details come from the server, `nvidia-smi`, `amd-smi`/`rocm-smi` and the OS; background load is not recorded. "
           f"Total time of the suite: {res['elapsed_s']:.0f} s.", ""]
     return "\n".join(L)
 
