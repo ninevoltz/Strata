@@ -140,6 +140,100 @@ class ServedName(unittest.TestCase):
         self.assertIn({"name": "rocm", "version": "10.1.0"}, software["runtime"])
 
 
+RTX3060 = [{"device_index": 0, "name": "NVIDIA GeForce RTX 3060", "memory_bytes": 12 * 2 ** 30,
+            "memory_kind": "dedicated", "power_limit_w": 170.0, "driver": "595.112.07"}]
+MI100 = [{"device_index": i, "name": "AMD Instinct MI100", "memory_bytes": 34342961152,
+          "memory_kind": "dedicated", "power_limit_w": None} for i in range(4)]
+MI100_DRIVER = "6.19.14.31400000"
+
+
+class MixedVendorHost(unittest.TestCase):
+    """A GeForce beside four Instinct cards, the model on the AMD ones.  The probe stopped at the first tool that
+    answered, so the standard report wrote the RTX 3060 and the CUDA runtime for a HIP run that never opened that card,
+    and `selected` numbered the wrong list."""
+
+    def hardware(self, backend=None, engine_build=None, selected=(), served_gpu="AMD Radeon + AMD Radeon + AMD Radeon + AMD Radeon"):
+        with mock.patch.object(bf, "nvidia_gpus", lambda: (list(RTX3060), "595.112.07", "13.2")), \
+             mock.patch.object(bf, "other_gpus", lambda: ([dict(c) for c in MI100], MI100_DRIVER)), \
+             mock.patch.object(bf, "rocm_version", lambda: "7.14.1"), \
+             mock.patch.object(bf, "storage_of", lambda model_dir: None), \
+             mock.patch.object(bf, "ram_bytes", lambda: 128 * 2 ** 30), \
+             mock.patch.object(bf, "cpu_name", lambda: "AMD Ryzen 9 9950X3D"):
+            block, machine = bf.hardware(bf.Why(), selected=list(selected), served_gpu=served_gpu, model_dir=None,
+                                         declared_background=["none declared"], backend=backend, engine_build=engine_build)
+        return block, machine
+
+    def test_the_hip_run_reports_the_amd_cards_and_rocm(self):
+        block, machine = self.hardware(backend="hip", selected=[3, 2, 1, 0])
+        self.assertEqual([c["name"] for c in block["gpus"]], ["AMD Instinct MI100"] * 4)
+        self.assertEqual(machine["driver"], MI100_DRIVER)
+        self.assertIsNone(machine["cuda"])
+        self.assertEqual(machine["rocm"], "7.14.1")
+
+    def test_the_cuda_run_still_reports_the_geforce(self):
+        block, machine = self.hardware(backend="cuda", served_gpu="NVIDIA GeForce RTX 3060")
+        self.assertEqual([c["name"] for c in block["gpus"]], ["NVIDIA GeForce RTX 3060"])
+        self.assertEqual((machine["driver"], machine["cuda"]), ("595.112.07", "13.2"))
+        self.assertIsNone(machine["rocm"])
+
+    def test_nothing_said_still_reports_the_geforce_first(self):
+        block, _ = self.hardware(served_gpu="NVIDIA GeForce RTX 3060")
+        self.assertEqual([c["name"] for c in block["gpus"]], ["NVIDIA GeForce RTX 3060"])
+
+    def test_the_engine_build_says_when_the_config_does_not(self):
+        # an older config with no `backend`: the engine's own build stamp (+rocm7.14) says.  Nothing selected means one
+        # card in the report (the protocol's rule), and the point here is *which* vendor's card that one is.
+        block, _ = self.hardware(engine_build={"name": "rocm", "version": "7.14.1"})
+        self.assertEqual([c["name"] for c in block["gpus"]], ["AMD Instinct MI100"])
+        self.assertEqual(bf.backend_vendor("hip", {"name": "cuda"}), "amd")      # the config wins
+        self.assertIsNone(bf.backend_vendor("sycl", None))
+
+    def test_the_runtime_block_names_rocm_and_not_cuda(self):
+        _, machine = self.hardware(backend="hip", selected=[3, 2, 1, 0])
+        software = bf.software(bf.Why(), dict(machine), engine_version="0.1.75.2", build_options=None)
+        self.assertIn({"name": "rocm", "version": "7.14.1"}, software["runtime"])
+        self.assertNotIn("cuda", json.dumps(software["runtime"]))
+
+
+@unittest.skipIf(os.name == "nt", "the probe is the non-Windows branch")
+class OlderRocmWithoutAmdSmi(unittest.TestCase):
+    """`rocm-smi` only (ROCm 6): the names, the one amdgpu driver version and each card's VRAM. It answered before
+    `amd-smi` did, so the report lost the cards' memory and said `the local tools did not report this card's memory`."""
+
+    PRODUCT = "\n".join(f"GPU[{i}]\t\t: Card Series: \t\tAMD Instinct MI100" for i in range(2))
+    MEMINFO = "\n".join(f"GPU[{i}]\t\t: VRAM Total Memory (B): 34342961152" for i in range(2))
+    DRIVER = "Driver version: %s" % MI100_DRIVER
+
+    def answer(self, cmd):
+        if cmd[:2] == ["rocm-smi", "--showproductname"]:
+            return self.PRODUCT
+        if cmd[:2] == ["rocm-smi", "--showmeminfo"]:
+            return self.MEMINFO
+        if cmd[:2] == ["rocm-smi", "--showdriverversion"]:
+            return self.DRIVER
+        return ""
+
+    def test_names_memory_and_driver(self):
+        with mock.patch.object(bf, "run_cmd", side_effect=self.answer):
+            cards, driver = bf.other_gpus()
+        self.assertEqual([c["name"] for c in cards], ["AMD Instinct MI100"] * 2)
+        self.assertEqual([c["memory_bytes"] for c in cards], [34342961152] * 2)
+        self.assertEqual(driver, MI100_DRIVER)
+        self.assertEqual([c["vendor"] for c in cards], ["amd"] * 2)
+
+    def test_amd_smi_answers_first_when_both_tools_are_there(self):
+        rocm = self.answer
+
+        def both(cmd):
+            return rocm(cmd) if cmd[:1] == ["rocm-smi"] else (json.dumps({"gpu_data": []}) if cmd[:2] == ["amd-smi", "static"] else
+                                                              "[]" if cmd[:3] == ["amd-smi", "list", "--json"] else "")
+        with mock.patch.object(bf, "run_cmd", side_effect=both), mock.patch.object(bf, "amd_smi_gpus",
+                                                                                  lambda: ([dict(c) for c in MI100], MI100_DRIVER)):
+            cards, driver = bf.other_gpus()
+        self.assertEqual([c["name"] for c in cards], ["AMD Instinct MI100"] * 4)
+        self.assertEqual(driver, MI100_DRIVER)
+
+
 class MacStillReadsItsChip(unittest.TestCase):
     """The amd-smi branch is for Linux; a Mac (os.name is posix there too) still takes its card from the chip name."""
 

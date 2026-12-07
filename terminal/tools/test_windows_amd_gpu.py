@@ -91,7 +91,8 @@ class Adapters(unittest.TestCase):
         with mock.patch.object(B, "run_cmd", return_value=""), mock.patch.object(B.os, "name", "nt"), \
                 mock.patch.object(T, "windows_amd_cards", return_value=cards):
             info = B.gpu_info_local()
-        self.assertEqual(info["gpus"], [{"name": "AMD Radeon RX 6900 XT", "vram_mib": 16384, "driver": "32.0.21001.9024"}])
+        self.assertEqual(info["gpus"], [{"name": "AMD Radeon RX 6900 XT", "vram_mib": 16384,
+                                         "driver": "32.0.21001.9024", "vendor": "amd"}])
 
 
 if __name__ == "__main__":

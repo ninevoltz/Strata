@@ -216,7 +216,7 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
         mib, watts = number(part[2]), number(part[3])
         cards.append({"device_index": int(part[0]), "name": part[1],
                       "memory_bytes": int(mib * 1024 * 1024) if mib else None,
-                      "memory_kind": "dedicated", "power_limit_w": watts, "driver": part[4]})
+                      "memory_kind": "dedicated", "power_limit_w": watts, "driver": part[4], "vendor": "nvidia"})
     cuda = None
     if cards:
         # driver 615 prints "CUDA UMD Version: 13.4" where older drivers print "CUDA Version: 13.0"
@@ -225,64 +225,118 @@ def nvidia_gpus() -> tuple[list[dict], str | None, str | None]:
     return cards, (cards[0]["driver"] if cards else None), cuda
 
 
-def other_gpus() -> tuple[list[dict], str | None]:
-    """AMD (rocm-smi, or the Windows registry), Apple silicon: -> (cards, driver version)."""
+def card_vendor(card: dict) -> str:
+    """'nvidia', 'amd', 'apple' or 'other' for a card the probes read: the probe's own vendor tag, or a word of the
+    card's name (a card handed in by a test or an older probe carries no tag)."""
+    tag = str(card.get("vendor") or "").lower()
+    if tag in ("nvidia", "amd", "apple"):
+        return tag
+    name = str(card.get("name") or "")
+    if re.search(r"(?i)\b(nvidia|geforce|tesla|quadro|rtx|gtx)\b", name):
+        return "nvidia"
+    if re.search(r"(?i)\b(amd|radeon|instinct)\b", name):
+        return "amd"
+    if re.search(r"(?i)\bapple\b", name):
+        return "apple"
+    return "other"
+
+
+def backend_vendor(backend: str | None, engine_build: dict | None = None) -> str | None:
+    """The card vendor a run's backend drives: HIP the AMD cards, CUDA the NVIDIA ones.  The engine's own build stamp
+    (`+rocm6.4` / `+cuda12.6` in its build_id) says when the config does not.  None when neither says - metal, sycl, a
+    CPU run or an old config - and then the report keeps the cards the local tools list first, as before."""
+    name = str(backend or "").strip().lower()
+    if name == "hip":
+        return "amd"
+    if name == "cuda":
+        return "nvidia"
+    if name in ("cpu", "metal", "sycl"):
+        return None
+    built = str((engine_build or {}).get("name") or "").lower()
+    if built in ("rocm", "hip"):
+        return "amd"
+    if built == "cuda":
+        return "nvidia"
+    return None
+
+
+def amd_smi_gpus() -> tuple[list[dict], str | None]:
+    """AMD's cards from `amd-smi`, the richer of the two AMD tools and the only one on ROCm 7 and newer (verified on
+    ROCm 10.1).  `static --asic` gives the marketing name, `static --driver` the kernel driver's version, and the PCI
+    address only comes from `amd-smi list`; the VRAM size is the amdgpu driver's sysfs file for that address.
+    -> (cards, driver version)."""
+    def amd_json(args):
+        try:
+            return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
+        except (ValueError, OSError):
+            return []
+    try:
+        bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
+    except (ValueError, OSError):
+        bdf = {}
+    drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
     cards, driver = [], None
-    rocm = run_cmd(["rocm-smi", "--showproductname"])
-    names = re.findall(r"Card [Ss]eries:\s*(.+)", rocm) or re.findall(r"Card [Mm]odel:\s*(.+)", rocm)
-    if names:
-        match = re.search(r"Driver version:\s*(\S+)", run_cmd(["rocm-smi", "--showdriverversion"]))
-        driver = match.group(1) if match else None
-        cards = [{"device_index": i, "name": n.strip(), "memory_bytes": None, "memory_kind": "dedicated",
-                  "power_limit_w": None} for i, n in enumerate(names)]
-    elif os.name == "nt":
+    for i, e in enumerate(amd_json(["--asic"])):
+        name = ((e.get("asic") or {}).get("market_name") or "").strip()
+        if not name:
+            continue
+        d = drv.get(e.get("gpu"), "")
+        driver = driver or (d if d.upper() not in ("", "N/A") else None)
+        vram = None
+        for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
+            try:
+                if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
+                    with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
+                        total = f.read().strip()
+                    vram = int(total) if total.isdigit() else None
+            except OSError:
+                pass
+        cards.append({"device_index": i, "name": name, "memory_bytes": vram, "memory_kind": "dedicated",
+                      "power_limit_w": None, "vendor": "amd"})
+    return cards, driver
+
+
+def rocm_smi_gpus() -> tuple[list[dict], str | None]:
+    """The older ROCm answer (`rocm-smi`, gone on ROCm 7+): `--showproductname` names the cards in GPU[i] order,
+    `--showdriverversion` prints one amdgpu driver version for all of them, and each card's VRAM comes from
+    `--showmeminfo vram`.  -> (cards, driver version)."""
+    out = run_cmd(["rocm-smi", "--showproductname"])
+    names = re.findall(r"Card [Ss]eries:\s*(.+)", out) or re.findall(r"Card [Mm]odel:\s*(.+)", out)
+    if not names:
+        return [], None
+    total = {int(g): int(b) for g, b in re.findall(r"GPU\[(\d+)\]\s*:\s*VRAM Total Memory \(B\):\s*(\d+)",
+                                                   run_cmd(["rocm-smi", "--showmeminfo", "vram"]))}
+    match = re.search(r"Driver version:\s*(\S+)", run_cmd(["rocm-smi", "--showdriverversion"]))
+    cards = [{"device_index": i, "name": n.strip(), "memory_bytes": total.get(i), "memory_kind": "dedicated",
+              "power_limit_w": None, "vendor": "amd"} for i, n in enumerate(names)]
+    return cards, (match.group(1) if match else None)
+
+
+def other_gpus() -> tuple[list[dict], str | None]:
+    """AMD's cards (`amd-smi` when it lists them, `rocm-smi` on older ROCm, the Windows registry on Windows) or Apple
+    silicon's chip: -> (cards, driver version).  Tagged with `vendor` like nvidia_gpus', so a PC with a GeForce beside
+    Instinct cards can be asked which family its backend drives."""
+    if os.name == "nt":
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from serve.telemetry import windows_amd_cards
             found = windows_amd_cards()
             cards = [{"device_index": i, "name": c["name"], "memory_bytes": c.get("vram_bytes") or None,
-                      "memory_kind": "dedicated", "power_limit_w": None} for i, c in enumerate(found)]
-            driver = next((c.get("driver") for c in found if c.get("driver")), None)
+                      "memory_kind": "dedicated", "power_limit_w": None, "vendor": "amd"} for i, c in enumerate(found)]
+            return cards, next((c.get("driver") for c in found if c.get("driver")), None)
         except Exception:                               # noqa: BLE001 - a report without the card's name is still a report
-            pass
-    elif os.name != "nt" and sys.platform != "darwin":      # (a Mac has no AMD card to ask for; its chip is read below)
-        # ROCm 7 and newer ship amd-smi and no rocm-smi (verified on ROCm 10.1). Different grammar: `static --asic`
-        # gives the marketing name, `static --driver` the kernel driver's version, and the PCI address only comes
-        # from `amd-smi list`; the VRAM size is the amdgpu driver's sysfs file for that address.
-        def amd_json(args):
-            try:
-                return json.loads(run_cmd(["amd-smi", "static"] + args + ["--json"]).strip() or "{}").get("gpu_data") or []
-            except (ValueError, OSError):
-                return []
-        try:
-            bdf = {e.get("gpu"): (e.get("bdf") or "") for e in json.loads(run_cmd(["amd-smi", "list", "--json"]).strip() or "[]")}
-        except (ValueError, OSError):
-            bdf = {}
-        drv = {e.get("gpu"): ((e.get("driver") or {}).get("version") or "") for e in amd_json(["--driver"])}
-        for i, e in enumerate(amd_json(["--asic"])):
-            name = ((e.get("asic") or {}).get("market_name") or "").strip()
-            if not name:
-                continue
-            d = drv.get(e.get("gpu"), "")
-            driver = driver or (d if d.upper() not in ("", "N/A") else None)
-            vram = None
-            for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
-                try:
-                    if bdf.get(e.get("gpu")) and os.path.basename(os.path.realpath(dev)).lower() == bdf[e["gpu"]].lower():
-                        with open(os.path.join(dev, "mem_info_vram_total"), encoding="utf-8") as f:
-                            total = f.read().strip()
-                        vram = int(total) if total.isdigit() else None
-                except OSError:
-                    pass
-            cards.append({"device_index": i, "name": name, "memory_bytes": vram, "memory_kind": "dedicated",
-                          "power_limit_w": None})
-    elif sys.platform == "darwin":
+            return [], None
+    if sys.platform == "darwin":                        # (a Mac has no AMD card to ask for; its chip is read here)
         chip = cpu_name()
         if chip:
-            cards = [{"device_index": 0, "name": chip, "memory_bytes": ram_bytes(), "memory_kind": "shared",
-                      "power_limit_w": None}]
-    return cards, driver
+            return [{"device_index": 0, "name": chip, "memory_bytes": ram_bytes(), "memory_kind": "shared",
+                     "power_limit_w": None, "vendor": "apple"}], None
+        return [], None
+    cards, driver = amd_smi_gpus()
+    if cards:
+        return cards, driver
+    return rocm_smi_gpus()
 
 
 def rocm_version() -> str | None:
@@ -369,11 +423,22 @@ def gpu_selection(config: dict | None, argv: list[str] | None) -> list[int]:
 
 
 def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir: Path | None,
-             declared_background: list[str]) -> tuple[dict, dict]:
+             declared_background: list[str], backend: str | None = None,
+             engine_build: dict | None = None) -> tuple[dict, dict]:
     """-> (the report's `hardware`, the driver and runtime facts the `software` block uses)."""
-    cards, driver, cuda = nvidia_gpus()
-    if not cards:
-        cards, driver = other_gpus()
+    nvidia_cards, nvidia_driver, cuda = nvidia_gpus()
+    other_cards, other_driver = other_gpus()
+    # Both vendors are read, and the run's backend says which family to keep: a PC with a GeForce beside Instinct cards
+    # numbers its cards twice (nvidia-smi's 0 and the HIP runtime's 0), so `selected` below has to index the cards the
+    # backend drives, and the GeForce must not stand in for cards the model never touched.  With nothing to go on - no
+    # backend, metal, sycl - the NVIDIA cards are reported first, as before.
+    every = nvidia_cards + other_cards
+    want = backend_vendor(backend, engine_build) or ("nvidia" if nvidia_cards else None)
+    cards = [c for c in every if card_vendor(c) == want] if want else list(every)
+    cards = cards or list(every)
+    family = card_vendor(cards[0]) if cards else want
+    driver = nvidia_driver if family == "nvidia" else other_driver
+    cuda = cuda if family == "nvidia" else None       # the PC's CUDA belongs to cards this run did not use
     if selected:
         cards = [c for c in cards if c["device_index"] in selected] or cards
     elif len(cards) > 1 and served_gpu:
