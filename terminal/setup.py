@@ -2593,6 +2593,59 @@ def choose_roles(a, found) -> list:
     return lst
 
 
+def amd_roles_cards(amd) -> list:
+    """The AMD cards as strata_control/gpu_roles.py reads them (the shape the app uses too): the number HIP gives
+    the card, its memory, usable False when Strata cannot run it (amd_problem), and the shared-memory mark."""
+    return [{"index": g["index"], "name": g["name"], "vram_gb": g["vram_gb"], "vendor": "amd",
+             "usable": amd_problem(g) is None, **({"uma": True} if g.get("uma") else {})} for g in amd]
+
+
+def choose_amd_roles(a, amd) -> list:
+    """The HIP twin of choose_roles, for a PC whose AMD cards were not named (--gpu / --gpus / --gpu-roles name
+    them, and the --gpus all of amd_parse_gpus picks the cards itself): two or more cards can share the model, so
+    ONE question, "Use these roles?", takes the recommendation (the best card Main, the others Helper, an APU and
+    a card with 8 GB or less Off).  Returns the card numbers in the engine's order (Main last) and keeps the roles
+    in a._roles for the config (docs/MULTI_GPU.md).  []: only one card can carry the model - setup picks it as it
+    always did, and nothing is asked."""
+    from strata_control import gpu_roles
+    can = [g for g in amd if amd_problem(g) is None and not g.get("uma")
+           and g["vram_gb"] >= SPLIT_MIN_VRAM_GB - 0.5]      # together_ok for AMD: a sharing card holds the dense weights and its own buffers
+    if len(can) < 2:
+        return []
+    cards = amd_roles_cards(amd)
+    roles = dict(gpu_roles.recommend(cards, "amd")["roles"])
+    say()
+    say("  Strata recommends a role for each graphics card. Main does the last steps of every answer; a Helper holds part of the model;")
+    say("  Off leaves the card alone (a card with 8 GB or less starts Off beside a bigger card). Details: docs/MULTI_GPU.md.")
+    by = {c["index"]: c for c in cards}
+    for i in sorted(roles):
+        say(f"    GPU {i + 1}  {gpu_roles.short_name(by[i]):<22} {by[i]['vram_gb']:>4.0f} GB   {roles[i].capitalize()}")
+    for g in amd:
+        if amd_problem(g) is not None and roles.get(g["index"]) == "off":
+            say(f"     (GPU {g['index'] + 1}, {g['name']}: {amd_problem(g)})")
+    if ask("Use these roles?", ["y", "n"], "y", a.yes or a.check) == "n":
+        while True:
+            try:
+                text = input("Roles, e.g. " + ",".join(f"{i}={r}" for i, r in sorted(roles.items())) + " (cards you leave out are Off): ").strip()
+            except EOFError:
+                fail("input ended before a setup answer was received", "run setup in a terminal, or pass --yes to accept the recommended roles")
+            if not text:
+                break
+            try:
+                roles = gpu_roles.roles_from_text(text, cards)
+                break
+            except ValueError as e:
+                say(f"  {e}")
+    roles = gpu_roles.normalize(roles, cards)
+    lst = gpu_roles.order(roles, cards)
+    if not lst:
+        fail("every graphics card is Off", "setup needs one card for Main (the app and `strata launch` can start with all cards Off)")
+    a._roles = roles
+    a._roles_cards = cards
+    ok(gpu_roles.describe(roles, cards))
+    return lst
+
+
 def split_mmap(cfg: dict) -> bool:
     """#364 #384: the low-RAM mode's resident variant (--resident-experts) has no layer split yet.  A config with it
     that runs on several GPUs reads the experts the GPUs do not hold through the OS file cache instead
@@ -14653,13 +14706,19 @@ def main() -> int:
                 fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable))
             chosen = [gpu]
         else:
-            gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory
-            chosen = [gpu]
-            if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
-                others = [g for g in usable if g is not gpu]
-                say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
-                    "the APU's shared memory. To use another: "
-                    + ", ".join(f"--gpu {g['index']} ({g['name']})" for g in others))
+            sel_amd = choose_amd_roles(a, amd)         # asked when two or more cards can share the model (roles: Main is last)
+            if sel_amd:
+                byid = {g["index"]: g for g in amd}
+                chosen = [byid[i] for i in sel_amd]
+                gpu = chosen[-1]                       # the Main card: the checks and the sizing below are its (roles: Main is last)
+            else:
+                gpu = min(usable, key=amd_rank)        # a discrete card before an APU, then the most memory
+                chosen = [gpu]
+                if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
+                    others = [g for g in usable if g is not gpu]
+                    say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
+                        "the APU's shared memory. To use another: "
+                        + ", ".join(f"--gpu {g['index']} ({g['name']})" for g in others))
         # the engine is compiled for every chosen card's architecture
         gpu = {**gpu, "count": len(amd), "archs": sorted({g["arch"] for g in chosen})}
         chosen = [gpu if g["index"] == gpu["index"] else g for g in chosen]
